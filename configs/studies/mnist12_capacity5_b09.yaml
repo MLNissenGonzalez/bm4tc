@@ -1,0 +1,26 @@
+# MNIST 12x12 at beta = 0.9, five seeds and the full robustness analysis at r40 and r160
+# (D216); the protocol is in mnist12_capacity5_b1.yaml.
+dataset: mnist12
+regime: nat
+seeds: [1, 2, 3, 4, 5]
+grid:
+  arch: [d3r40, d3r160]
+  beta: [0.9]
+config:
+  trainer.max_epoch: 600
+  trainer.batch_size: 512
+  trainer.patience: 600
+  trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
+archs:
+  d3r40: {trainer.optimizer.kwargs.lr: 0.0004658}
+  d3r160: {trainer.optimizer.kwargs.lr: 0.0001165}
+hpo: null
+analysis:
+  batch_size: 512              # D133
+  detector_masks:              # D194, as mnist12_nat
+    [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]
+  sweep_purify:                # D132, D158, as mnist12_nat
+    enabled: true
+    step: 0.3
+    sweeps: [1]
+    adaptive_seeds: [1]

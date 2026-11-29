@@ -1,0 +1,31 @@
+# MNIST 12x12, NAT, five seeds and the full robustness analysis at r40 and r160 (D216).
+# One study per beta (_b0, _b05, _b09, _b1), the same protocol in each; it is stated here once.
+# Training exactly as D213's mnist12_capacity_b*.yaml: lr = lr40(beta) * 40 / r (D201's rule),
+# a fixed 600 epochs (D207), best epoch on objective/valid (D8). Seed 1 retrains D213's seed 1
+# (a reproducibility check). The analysis is mnist12_nat's, so its robustness lines compare:
+# adaptive attacks on (D114, D129), its detector masks (D194), one Gibbs sweep of step 0.3
+# attacked adaptively on seed 1 (D132, D158). Launch with OMP_NUM_THREADS=2 per unit (D215).
+dataset: mnist12
+regime: nat
+seeds: [1, 2, 3, 4, 5]
+grid:
+  arch: [d3r40, d3r160]
+  beta: [1]
+config:
+  trainer.max_epoch: 600
+  trainer.batch_size: 512
+  trainer.patience: 600
+  trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
+archs:
+  d3r40: {trainer.optimizer.kwargs.lr: 0.00172}
+  d3r160: {trainer.optimizer.kwargs.lr: 0.0004299}
+hpo: null
+analysis:
+  batch_size: 512              # D133
+  detector_masks:              # D194, as mnist12_nat
+    [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]
+  sweep_purify:                # D132, D158, as mnist12_nat
+    enabled: true
+    step: 0.3
+    sweeps: [1]
+    adaptive_seeds: [1]
