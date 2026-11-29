@@ -4,7 +4,7 @@ dataset: mnist12
 regime: nat
 seeds: [1, 2, 3, 4, 5]
 grid:
-  arch: [d3r40, d3r160]
+  arch: [d3r40]
   beta: [0.5]
 config:
   trainer.max_epoch: 600
@@ -13,7 +13,6 @@ config:
   trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
 archs:
   d3r40: {trainer.optimizer.kwargs.lr: 0.0001111}
-  d3r160: {trainer.optimizer.kwargs.lr: 2.777e-05}
 hpo: null
 analysis:
   batch_size: 512              # D133

@@ -5,11 +5,13 @@
 # (a reproducibility check). The analysis is mnist12_nat's, so its robustness lines compare:
 # adaptive attacks on (D114, D129), its detector masks (D194), one Gibbs sweep of step 0.3
 # attacked adaptively on seed 1 (D132, D158). Launch with OMP_NUM_THREADS=2 per unit (D215).
+# r160 is in mnist12_capacity5r160_b*.yaml: a study holds one lock, and r160 trains while
+# r40's seed-1 analysis (the adaptive Gibbs attack, hours per run) holds this one.
 dataset: mnist12
 regime: nat
 seeds: [1, 2, 3, 4, 5]
 grid:
-  arch: [d3r40, d3r160]
+  arch: [d3r40]
   beta: [1]
 config:
   trainer.max_epoch: 600
@@ -18,7 +20,6 @@ config:
   trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
 archs:
   d3r40: {trainer.optimizer.kwargs.lr: 0.00172}
-  d3r160: {trainer.optimizer.kwargs.lr: 0.0004299}
 hpo: null
 analysis:
   batch_size: 512              # D133
