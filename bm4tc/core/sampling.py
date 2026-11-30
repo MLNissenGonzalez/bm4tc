@@ -17,9 +17,12 @@ For 1.1.6: ``n_sites`` is ``n_features``; nodes have ``rank``, not ``ndim``;
 - **One domain per sample.** A domain may be ``(n_samples, domain_size)``, e.g. a
   window around each sample's current value (Gibbs purification).
 - **The site's weights first.** At each sampled site everything but the site's
-  physical edge is contracted first, so the cost does not depend on the number
-  of candidates. ``develop`` contracted every candidate with the environments,
-  so time and memory grew with ``domain_size`` × bond dimension².
+  physical edge is contracted first, so that part's cost does not depend on
+  the number of candidates; the candidates then cost batch × ``domain_size`` ×
+  the two environments' columns (one each where nothing is summed, ≤ 10 in
+  Gibbs purification). ``develop`` contracted every candidate with the
+  environments, so time and memory grew with ``domain_size`` × bond
+  dimension².
 - **Every environment a square root** (D217). An environment is a tensor F with
   a mixing leg; its density is ρ = F F†. Where nothing is summed F has one
   column (the ket alone, one vector per sample). Summing a site adds a column
