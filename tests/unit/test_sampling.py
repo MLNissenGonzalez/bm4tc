@@ -7,8 +7,8 @@ that records its input, so a test sees each distribution and the path is
 deterministic. The second part checks it on the ConditionalBornMachine: the class
 is summed out or fixed, and ``sample(in_condition=x)`` is one Gibbs sweep, checked
 against the full-chain sweep that GibbsPurification ran before D101. The third part
-checks per-sample domains and the uniform fallback (D101), the fourth the nodes kept
-between calls (D103).
+checks per-sample domains and the uniform fallback (D101), the fourth the square-root
+environments (D217), the fifth the nodes kept between calls (D103).
 """
 import itertools
 import warnings
@@ -601,34 +601,17 @@ def test_per_sample_domain_rejects_wrong_rows_and_build_matrices():
 def test_weights_are_divided_by_their_row_maximum():
     # Finite weights only: rows without usable weight are handled by ``sample``
     probs = torch.tensor([[0., 0., 0.], [1., 0., 3.]])
-    clean = SamplingMPS._probabilities_from_amplitudes(probs)
+    clean = SamplingMPS._divided_by_row_max(probs)
     assert torch.allclose(clean, torch.tensor([[0., 0., 0.], [1 / 3, 0., 1.]]))
 
 
 def test_huge_finite_weights_keep_their_ratios():
     # Each weight is finite, but a row sum would overflow float32.
     probs = torch.tensor([[3e38, 3e38, 0.], [1e-40, 3e-40, 0.]])
-    clean = SamplingMPS._probabilities_from_amplitudes(probs)
+    clean = SamplingMPS._divided_by_row_max(probs)
     assert torch.isfinite(clean).all()
     assert torch.allclose(clean / clean.sum(dim=1, keepdim=True),
                               torch.tensor([[0.5, 0.5, 0.], [0.25, 0.75, 0.]]))
-
-
-def test_complex_weights_use_the_real_part():
-    probs = torch.tensor([[1 + 0j, 3 + 0j], [0j, 0j]])
-    clean = SamplingMPS._probabilities_from_amplitudes(probs)
-    assert torch.allclose(clean, torch.tensor([[1 / 3, 1.], [0., 0.]]))
-
-
-def test_the_imaginary_part_warning_has_a_tolerance():
-    # D126: rounding gives a double layer an imaginary part that grows with the
-    # chain, so ``sample`` passes 1e-5 · n_features.
-    probs = torch.tensor([[1 + 1e-3j, 1 + 0j]])
-    with pytest.warns(UserWarning, match='imaginary'):
-        SamplingMPS._probabilities_from_amplitudes(probs)
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        SamplingMPS._probabilities_from_amplitudes(probs, imag_tol=1e-5 * 784)
 
 
 def test_rows_of_some_samples_without_weight_are_drawn_uniformly():
@@ -650,11 +633,6 @@ def test_rows_of_some_samples_without_weight_are_drawn_uniformly():
     assert samples.shape == (4, 3)
 
 
-def test_negative_weights_still_raise():
-    with pytest.raises(ValueError, match='negative'):
-        SamplingMPS._probabilities_from_amplitudes(torch.tensor([[1., -0.5]]))
-
-
 def test_sample_with_no_usable_weight_warns_once_with_the_count():
     mps = SamplingMPS(n_features=3, phys_dim=2, bond_dim=2, boundary='obc')
     for node in mps.mats_env:
@@ -663,6 +641,81 @@ def test_sample_with_no_usable_weight_warns_once_with_the_count():
         samples = mps.sample(n_samples=4)
     assert len([w for w in record if 'usable' in str(w.message)]) == 1
     assert samples.shape == (4, 3)
+
+
+# ── square-root environments (D217) ──────────────────────────────────────────
+# Every environment is F with ρ = F F†, so a weight is a sum of squared moduli:
+# never negative. Two layers (D106) lost a whole row's sign once a sample's density
+# fell below rounding (D216: r40 β 0.5 seed 4, ε 0.1); their error grows with twice
+# the exponent of the square root's.
+
+def _shrinking_chain(n_given, s, r=8, n_classes=10, seed=0):
+    """Tensors of an MPS whose last site is a class of ``n_classes`` values and
+    whose given value e0 at each of the ``n_given`` middle sites shrinks the true
+    part of the class-summed environment by ``s`` while leaving the rest: the
+    rounding error grows against the true part at every site."""
+    g = torch.Generator().manual_seed(seed)
+    last = torch.randn(r, n_classes, generator=g, dtype=torch.float64)
+    last[r // 2:] = 0
+    mids, basis = [], torch.eye(r, dtype=torch.float64)
+    for _ in range(n_given):
+        q, _ = torch.linalg.qr(torch.randn(r, r, generator=g, dtype=torch.float64))
+        shrink = torch.ones(r, dtype=torch.float64)
+        shrink[:r // 2] = s
+        site = torch.randn(r, 2, r, generator=g, dtype=torch.float64)
+        site[:, 0, :] = q @ torch.diag(shrink) @ basis.T
+        mids.append(site)
+        basis = q
+    first = torch.randn(2, r, generator=g, dtype=torch.float64)
+    return [first] + mids[::-1] + [last]
+
+
+def _first_weights(tensors, dtype, captured):
+    mps = SamplingMPS(tensors=[t.to(dtype) for t in tensors],
+                      out_features=[len(tensors) - 1])
+    given = torch.zeros(1, len(tensors) - 1, 2, dtype=dtype)
+    given[..., 0] = 1
+    captured.clear()
+    mps.sample(in_condition=given, renormalize=True)
+    return captured[0].double()
+
+
+def test_float32_weights_stay_positive_where_two_layers_went_negative(captured):
+    # 14 given sites shrinking by 0.5: two layers raised "negative beyond numerical
+    # tolerance" in float32 (measured on the code before D217); the square root
+    # stays within 2e-4 of float64.
+    tensors = _shrinking_chain(n_given=14, s=0.5)
+    exact = _first_weights(tensors, torch.float64, captured)
+    single = _first_weights(tensors, torch.float32, captured)
+    assert (single >= 0).all()
+    assert torch.allclose(single, exact, atol=1e-3)
+
+
+def test_the_mixing_leg_is_cut_to_the_bond(monkeypatch):
+    # Summed sites widen F by their dimension; past the bond's dimension a QR cuts
+    # it back, so memory stays that of the bond (D106's objection to the open
+    # class leg: d_out^k for k output sites).
+    mps = SamplingMPS(n_features=8, phys_dim=3, bond_dim=4, boundary='obc',
+                      out_features=[1, 3, 5, 6])
+    widths = []
+    step = SamplingMPS._sample_right_step
+
+    def recording(self, *args, **kwargs):
+        env = step(self, *args, **kwargs)
+        widths.append((env.shape[-2], env.shape[-1]))
+        return env
+    monkeypatch.setattr(SamplingMPS, '_sample_right_step', recording)
+    mps.sample(n_samples=3)
+    assert max(width for _, width in widths) > 3          # summed sites widened F
+    assert all(width <= bond for bond, width in widths)
+
+
+def test_a_non_hermitian_metric_raises():
+    mps = SamplingMPS(n_features=3, phys_dim=2, bond_dim=2, boundary='obc')
+    with pytest.raises(ValueError, match='Hermitian'):
+        mps.sample(n_samples=2,
+                   embedding_matrices=torch.tensor([[1., 1.], [0., 1.]]))
+    assert mps.sample(n_samples=2).shape == (2, 3)
 
 
 # ── nodes kept between calls (D103) ──────────────────────────────────────────

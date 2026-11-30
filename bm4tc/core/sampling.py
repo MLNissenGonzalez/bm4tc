@@ -17,27 +17,35 @@ For 1.1.6: ``n_sites`` is ``n_features``; nodes have ``rank``, not ``ndim``;
 - **One domain per sample.** A domain may be ``(n_samples, domain_size)``, e.g. a
   window around each sample's current value (Gibbs purification).
 - **The site's weights first.** At each sampled site everything but the site's
-  physical edge is contracted first, so the cost does not depend on the number
-  of candidates: with both environments single-layer, one amplitude per
-  candidate (the weight is its squared modulus); otherwise the site's reduced
-  density matrix (``phys_dim`` × ``phys_dim`` per sample) and one quadratic form
-  per candidate. ``develop`` contracted every candidate with the environments,
-  so time and memory grew with ``domain_size`` × bond dimension².
-- **Double layers only where something is summed** (Martin's rule). An
-  environment is double-layer (ket and bra contracted together) only if it
-  contains a summed site: an output node, or, without ``in_condition``, an input
-  to the right of the drawn site. Elsewhere it is the ket alone. So:
+  physical edge is contracted first, so that part's cost does not depend on
+  the number of candidates; the candidates then cost batch × ``domain_size`` ×
+  the two environments' columns (one each where nothing is summed, ≤ 10 in
+  Gibbs purification). ``develop`` contracted every candidate with the
+  environments, so time and memory grew with ``domain_size`` × bond
+  dimension².
+- **Every environment a square root** (D217). An environment is a tensor F with
+  a mixing leg; its density is ρ = F F†. Where nothing is summed F has one
+  column (the ket alone, one vector per sample). Summing a site adds a column
+  per value: an output node directly, an input through a square root C of its
+  physical metric, M = C C†. Past the bond dimension a QR cuts F back to it
+  (F F† = R† R for F† = Q R), so its memory is at most the bond's. A weight is
+  Σ |F_L A(x) F_R|² over the columns, a sum of squared moduli: never negative,
+  and real. So:
 
-  - *Gibbs refinement* (``in_condition``, no output node): single-layer
+  - *Gibbs refinement* (``in_condition``, no output node): one column
     throughout;
-  - *normal sampling* (no ``in_condition``, no output node): single left, double
-    right environments without batch edge (bond dimension² once, not per
-    sample);
+  - *normal sampling* (no ``in_condition``, no output node): one-column left,
+    and right environments without batch edge that widen to the bond;
   - *sampling from a marginal* (an output node, e.g. the class for Gibbs
-    purification): the environments that contain it are double; with
-    ``in_condition`` and the class in the middle, exactly one of the two at each
-    site, and the right ones kept for the sweep cost batch × bond dimension²
-    each, left of the class.
+    purification): the environments that contain it have one column per class
+    value, batch × bond dimension × classes each for the right ones kept for
+    the sweep.
+
+  ``develop``, and this module before D217, contracted two layers (ket and bra)
+  wherever something was summed. That is positive semi-definite only in exact
+  arithmetic: its float32 error grows with twice the exponent of one layer's,
+  and a sample whose density fell below rounding got a row of negative weights
+  (D216). The square root is as exact as the amplitudes themselves.
 - **Fixed sampling nodes.** Each step of the sweep (a right environment absorbing
   a site, the left one absorbing a drawn or summed site, a site's weights) is a
   small fixed network of virtual leaves built at its first use; later sites only
@@ -53,13 +61,6 @@ For 1.1.6: ``n_sites`` is ``n_features``; nodes have ``rank``, not ``ndim``;
   tensors and repeats the same operations: no new nodes, no edges connected, no
   reset. ``reset``, and ``forward`` through it, removes them; ``develop`` built
   and reset every call.
-- **Float32 precision (notes:evidence, "Sampling" step 6).** A double layer is
-  positive semi-definite in exact arithmetic, not after float32 rounding: its
-  error grows like the square of the contraction's cancellation (one layer:
-  linearly), so long chains with improbable candidate windows can give negative
-  weights, which raise past tolerance. Its imaginary part, which only rounding
-  gives it, grows with the chain too: the warning about it fires above
-  1e-5 · ``n_features`` of the weights' scale (D126; ``develop``: 1e-5).
 
 Norms are discarded (``renormalize`` divides each environment by one scalar per
 sample): sampling needs only ratios between candidates, and no gradients.
@@ -497,16 +498,19 @@ class SamplingMPS(tk.models.MPS):
         return cond_mps
 
     @staticmethod
-    def _renormalize_sample_env(node: AbstractNode) -> AbstractNode:
-        """Divides a sweep environment by its norm over all non-batch axes.
-
-        That is one scalar per sample, common to every candidate value, so no
-        sampling probability changes; it only keeps long chains in range.
-        """
-        axes = [axis.name for axis in node.axes if not axis.is_batch()]
-        if axes:
-            node = node.renormalize(axis=axes)
-        return node
+    def _metric_root(matrix: torch.Tensor) -> torch.Tensor:
+        """A square root C of a physical metric, M = C C†: summing a site
+        through M multiplies an environment F by C, so ρ = F F† stays a
+        square (D217). Raises if M is not Hermitian positive semi-definite."""
+        if not torch.allclose(matrix, matrix.mH):
+            raise ValueError('`embedding_matrices` should be Hermitian')
+        values, vectors = torch.linalg.eigh(matrix)
+        tol = 1000 * torch.finfo(values.dtype).eps * \
+            values.abs().max().clamp_min(1)
+        if (values < -tol).any():
+            raise ValueError('`embedding_matrices` should be positive '
+                             'semi-definite: an eigenvalue is negative')
+        return vectors * values.clamp_min(0).sqrt().to(vectors.dtype)
 
     @staticmethod
     def _trapezoidal_weights(domain: torch.Tensor) -> torch.Tensor:
@@ -523,35 +527,12 @@ class SamplingMPS(tk.models.MPS):
         return torch.trapezoid(grid_basis, x=domain, dim=0)
 
     @staticmethod
-    def _probabilities_from_amplitudes(probs: torch.Tensor,
-                                       imag_tol: float = 1e-5) -> torch.Tensor:
-        """Cleans finite Born weights: their real part, clamped at zero, each
-        row divided by its maximum (which keeps the row's sum finite). A row
-        without weight stays zero. Warns when the imaginary part exceeds
-        ``imag_tol`` of the weights' scale."""
-        if torch.is_complex(probs):
-            scale = probs.abs().max().detach()
-            imag = probs.imag.abs().max().detach()
-            if scale > 0:
-                if imag > (imag_tol * scale):
-                    warnings.warn(
-                        'Probabilities have a non-negligible imaginary part. '
-                        'Only their real part will be used')
-            probs = probs.real
-
-        if not torch.is_floating_point(probs):
-            probs = probs.float()
-
-        finfo = torch.finfo(probs.dtype)
-        scale = probs.abs().max().detach().clamp_min(1)
-        tol = 1000 * finfo.eps * scale
-        if (probs < -tol).any():
-            raise ValueError(
-                'Some probabilities are negative beyond numerical tolerance')
-
-        probs = probs.clamp_min(0)
+    def _divided_by_row_max(probs: torch.Tensor) -> torch.Tensor:
+        """Finite, non-negative weights (sums of squared moduli), each row
+        divided by its maximum, which keeps the row's sum finite. A row
+        without weight stays zero."""
         row_max = probs.amax(dim=1, keepdim=True)
-        return probs / row_max.clamp_min(finfo.tiny)
+        return probs / row_max.clamp_min(torch.finfo(probs.dtype).tiny)
 
     def _sample_apply_embedding(self,
                                 domain: torch.Tensor,
@@ -888,233 +869,170 @@ class SamplingMPS(tk.models.MPS):
                 nodes[name]._direct_set_tensor(tensor)
         return nodes
 
-    def _sample_env_axes(self,
-                         bond: Text,
-                         double: bool,
-                         batched: bool = True,
-                         bra: bool = False) -> Tuple[Text, ...]:
-        """Axis names of a sweep environment: its open bond (``right`` for a
+    def _sample_env_axes(self, bond: Text, batched: bool = True
+                         ) -> Tuple[Text, ...]:
+        """Axis names of a sweep environment F: its open bond (``right`` for a
         left environment, ``left`` for a right one), the closing bond ``loop``
-        with PBC, and their ``_copy`` on the bra layer when it is double (or
-        when it is the bra of a single one)."""
-        names = [bond] + (['loop'] if self._boundary == 'pbc' else [])
-        if bra:
-            names = [name + '_copy' for name in names]
-        elif double:
-            names = names + [name + '_copy' for name in names]
-        return (('batch',) if batched else ()) + tuple(names)
+        with PBC, and its mixing leg (``lmix`` / ``rmix``). The environment's
+        density is ρ = F F†, summed over the mixing leg."""
+        mix = 'lmix' if bond == 'right' else 'rmix'
+        loop = ('loop',) if self._boundary == 'pbc' else ()
+        return (('batch',) if batched else ()) + (bond,) + loop + (mix,)
 
-    def _sample_env_tensor(self,
-                           node: AbstractNode,
-                           axes: Tuple[Text, ...],
+    @staticmethod
+    def _sample_env_finish(env: torch.Tensor,
+                           batched: bool,
                            renormalize: bool) -> torch.Tensor:
-        """The tensor of a new environment, its axes in the order ``axes``."""
+        """A new environment F (mixing leg last): its mixing leg cut to the
+        dimension D of its bonds when it is wider, and, with ``renormalize``,
+        F divided by its norm (one scalar per sample, which no sampling
+        probability depends on; it keeps long chains in range).
+
+        Wider than D, F F† is unchanged by a QR of F† = Q R: F F† = R† R, so
+        R† (D columns) replaces F."""
+        n_batch = 1 if batched else 0
+        bonds = env.shape[n_batch:-1]
+        size = bonds.numel()
+        if env.shape[-1] > size:
+            flat = env.reshape(*env.shape[:n_batch], size, env.shape[-1])
+            r = torch.linalg.qr(flat.mH, mode='r').R
+            env = r.mH.reshape(*env.shape[:n_batch], *bonds, size)
         if renormalize:
-            node = self._renormalize_sample_env(node)
-        return node.tensor.permute([node.get_axis_num(axis) for axis in axes])
+            if batched:
+                norm = env.flatten(1).norm(dim=1)
+                env = env / norm.reshape(-1, *([1] * (env.ndim - 1)))
+            else:
+                env = env / env.norm()
+        return env
+
+    def _sample_env_from(self,
+                         node: AbstractNode,
+                         bond: Text,
+                         batched: bool,
+                         summed: Optional[Text],
+                         renormalize: bool) -> torch.Tensor:
+        """The environment F a step's ``node`` holds, in the axis order of
+        ``_sample_env_axes``. A summed site's leg ``summed`` joins the mixing
+        leg: summing a site of ρ = F F† adds its values as columns of F."""
+        axes = self._sample_env_axes(bond, batched)
+        if summed is not None:
+            axes = axes + (summed,)
+        env = node.tensor.permute([node.get_axis_num(axis) for axis in axes])
+        if summed is not None:
+            env = env.reshape(*env.shape[:-2], -1)
+        return self._sample_env_finish(env, batched, renormalize)
 
     def _sample_right_step(self,
                            kernels: Dict,
                            site: int,
                            right: torch.Tensor,
-                           double: bool,
                            batched: bool,
                            data: Optional[torch.Tensor],
-                           matrix: Optional[torch.Tensor],
+                           root: Optional[torch.Tensor],
                            renormalize: bool) -> torch.Tensor:
-        """Absorbs ``site`` into a right environment (moving left).
+        """Absorbs ``site`` into a right environment F (moving left).
 
-        With ``data`` (a given input) each layer contracts it into the site
-        first, and a single environment stays single. Otherwise the site is
-        summed (through ``matrix``, its physical metric, for an input; directly
-        for an output), which makes the environment double.
+        With ``data`` (a given input), F ← A(data) F, its mixing leg unchanged.
+        Otherwise the site is summed, which widens the mixing leg: an output
+        directly (one column of F per value), an input through ``root``, a
+        square root C of its physical metric M = C C† (one column per column
+        of C).
         """
         tensor = self._mats_env[site].tensor
-        site_axes, bra_axes = ('left', 'input', 'right'), \
-            ('left_copy', 'input_copy', 'right_copy')
-        env_axes = self._sample_env_axes('left', double, batched)
-        leaves = {'A': (site_axes, tensor), 'R': (env_axes, right)}
+        leaves = {'A': (('left', 'input', 'right'), tensor),
+                  'R': (self._sample_env_axes('left', batched), right)}
         edges = [(('A', 'right'), ('R', 'left'))]
         summed = data is None
-        new_double = double or summed
-        if double or summed:
-            leaves['Ab'] = (bra_axes, tensor.conj())
-            if double:
-                edges.append((('Ab', 'right_copy'), ('R', 'left_copy')))
-            else:
-                leaves['Rb'] = (self._sample_env_axes('left', False, batched,
-                                                      bra=True),
-                                right.conj())
-                edges.append((('Ab', 'right_copy'), ('Rb', 'left_copy')))
         if summed:
-            if matrix is None:
-                edges.append((('A', 'input'), ('Ab', 'input_copy')))
-            else:
-                leaves['M'] = (('input', 'input_copy'), matrix)
-                edges += [(('A', 'input'), ('M', 'input')),
-                          (('M', 'input_copy'), ('Ab', 'input_copy'))]
+            if root is not None:
+                leaves['M'] = (('input', 'column'), root)
+                edges.append((('A', 'input'), ('M', 'input')))
         else:
             leaves['D'] = (('batch', 'feature'), data)
             edges.append((('A', 'input'), ('D', 'feature')))
-            if double:
-                leaves['Db'] = (('batch', 'feature'), data.conj())
-                edges.append((('Ab', 'input_copy'), ('Db', 'feature')))
 
-        key = ('right', tensor.shape, double, batched, summed,
-               matrix is None)
+        key = ('right', tensor.shape, right.shape[-1], batched, summed,
+               None if root is None else root.shape)
         n = self._sample_kernel(kernels, key, leaves, edges)
         if not summed:
-            if double:
-                result = ((n['A'] @ n['D']) @ n['R']) @ (n['Ab'] @ n['Db'])
-            else:
-                result = (n['A'] @ n['R']) @ n['D']
-        else:
-            half = n['A'] @ n['R']
-            if matrix is not None:
-                half = half @ n['M']
-            if double:
-                result = half @ n['Ab']
-            else:
-                result = half @ (n['Ab'] @ n['Rb'])
-        return self._sample_env_tensor(
-            result, self._sample_env_axes('left', new_double, batched),
-            renormalize)
+            return self._sample_env_from((n['A'] @ n['D']) @ n['R'], 'left',
+                                         batched, None, renormalize)
+        result = n['A'] @ n['R']
+        if root is not None:
+            return self._sample_env_from(result @ n['M'], 'left', batched,
+                                         'column', renormalize)
+        return self._sample_env_from(result, 'left', batched, 'input',
+                                     renormalize)
 
     def _sample_left_step(self,
                           kernels: Dict,
                           site: int,
                           left: torch.Tensor,
-                          double: bool,
                           selected: Optional[torch.Tensor],
                           renormalize: bool) -> torch.Tensor:
-        """Absorbs ``site`` into the left environment (moving right): the
-        drawn values ``selected`` of an input, contracted on each layer, or an
-        output, summed, which makes the environment double."""
+        """Absorbs ``site`` into the left environment F (moving right): the
+        drawn values ``selected`` of an input, F ← F A(selected), or an output,
+        summed, one column of F per value."""
         tensor = self._mats_env[site].tensor
-        site_axes, bra_axes = ('left', 'input', 'right'), \
-            ('left_copy', 'input_copy', 'right_copy')
-        leaves = {'A': (site_axes, tensor),
-                  'L': (self._sample_env_axes('right', double), left)}
+        leaves = {'A': (('left', 'input', 'right'), tensor),
+                  'L': (self._sample_env_axes('right'), left)}
         edges = [(('L', 'right'), ('A', 'left'))]
         summed = selected is None
-        if double or summed:
-            leaves['Ab'] = (bra_axes, tensor.conj())
-            if double:
-                edges.append((('L', 'right_copy'), ('Ab', 'left_copy')))
-            else:
-                leaves['Lb'] = (self._sample_env_axes('right', False,
-                                                      bra=True),
-                                left.conj())
-                edges.append((('Lb', 'right_copy'), ('Ab', 'left_copy')))
-        if summed:
-            edges.append((('A', 'input'), ('Ab', 'input_copy')))
-        else:
+        if not summed:
             leaves['S'] = (('batch', 'feature'), selected)
             edges.append((('A', 'input'), ('S', 'feature')))
-            if double:
-                leaves['Sb'] = (('batch', 'feature'), selected.conj())
-                edges.append((('Ab', 'input_copy'), ('Sb', 'feature')))
 
-        key = ('left', tensor.shape, double, summed)
+        key = ('left', tensor.shape, left.shape[-1], summed)
         n = self._sample_kernel(kernels, key, leaves, edges)
-        if not summed:
-            if double:
-                result = (n['L'] @ (n['A'] @ n['S'])) @ (n['Ab'] @ n['Sb'])
-            else:
-                result = (n['L'] @ n['A']) @ n['S']
-        elif double:
-            result = (n['L'] @ n['A']) @ n['Ab']
-        else:
-            result = (n['L'] @ n['A']) @ (n['Lb'] @ n['Ab'])
-        return self._sample_env_tensor(
-            result, self._sample_env_axes('right', double or summed),
-            renormalize)
+        if summed:
+            return self._sample_env_from(n['L'] @ n['A'], 'right', True,
+                                         'input', renormalize)
+        return self._sample_env_from(n['L'] @ (n['A'] @ n['S']), 'right',
+                                     True, None, renormalize)
 
     def _sample_site_weights(self,
                              kernels: Dict,
                              site: int,
                              left: torch.Tensor,
-                             left_double: bool,
                              right: torch.Tensor,
-                             right_double: bool,
                              right_batched: bool,
                              embedded: torch.Tensor) -> torch.Tensor:
         """The Born weight of every candidate value of ``site`` given the
         rest, ``(n_samples, domain_size)``.
 
-        Everything but the site's physical edge is contracted first, so the
-        cost does not depend on the number of candidates. With both
-        environments single (nothing summed) that is one amplitude per
-        candidate, whose squared modulus is the weight. Otherwise it is the
-        site's reduced density matrix, and each weight is a quadratic form on
-        it.
+        One amplitude per candidate and per pair of columns of the two
+        environments, F_L A(x) F_R; the weight is the sum of their squared
+        moduli, w(x) = Σ |F_L A(x) F_R|² = tr(ρ_L A(x) ρ_R A(x)†). So it is
+        non-negative by construction, however rounding has changed the
+        environments.
         """
         tensor = self._mats_env[site].tensor
-        pbc = self._boundary == 'pbc'
         per_sample = embedded.ndim == 3
         candidate_axes = ('batch', 'domain_batch', 'feature') if per_sample \
             else ('domain_batch', 'feature')
         leaves = {
             'A': (('left', 'input', 'right'), tensor),
-            'L': (self._sample_env_axes('right', left_double), left),
-            'R': (self._sample_env_axes('left', right_double, right_batched),
-                  right),
+            'L': (self._sample_env_axes('right'), left),
+            'R': (self._sample_env_axes('left', right_batched), right),
             'C': (candidate_axes, embedded)}
         edges = [(('L', 'right'), ('A', 'left')),
                  (('A', 'right'), ('R', 'left')),
                  (('A', 'input'), ('C', 'feature'))]
-        if pbc:
+        if self._boundary == 'pbc':
             edges.append((('L', 'loop'), ('R', 'loop')))
 
-        density = left_double or right_double
-        if density:
-            leaves['Ab'] = (('left_copy', 'input_copy', 'right_copy'),
-                            tensor.conj())
-            leaves['Cb'] = (candidate_axes, embedded.conj())
-            edges.append((('Ab', 'input_copy'), ('Cb', 'feature')))
-            # Each layer's bonds go to the environment that holds that layer.
-            if left_double:
-                bra_left = ('L', 'right_copy'), ('L', 'loop_copy')
-            else:
-                leaves['Lb'] = (self._sample_env_axes('right', False,
-                                                      bra=True),
-                                left.conj())
-                bra_left = ('Lb', 'right_copy'), ('Lb', 'loop_copy')
-            if right_double:
-                bra_right = ('R', 'left_copy'), ('R', 'loop_copy')
-            else:
-                leaves['Rb'] = (self._sample_env_axes('left', False,
-                                                      right_batched,
-                                                      bra=True),
-                                right.conj())
-                bra_right = ('Rb', 'left_copy'), ('Rb', 'loop_copy')
-            edges += [(bra_left[0], ('Ab', 'left_copy')),
-                      (('Ab', 'right_copy'), bra_right[0])]
-            if pbc:
-                edges.append((bra_left[1], bra_right[1]))
-
-        key = ('site', tensor.shape, left_double, right_double,
+        key = ('site', tensor.shape, left.shape[-1], right.shape[-1],
                right_batched, per_sample)
         n = self._sample_kernel(kernels, key, leaves, edges)
-        if not density:
-            amplitudes = ((n['L'] @ n['A']) @ n['R']) @ n['C']
-            weights = amplitudes.tensor
-            weights = weights.real ** 2 + weights.imag ** 2 \
-                if torch.is_complex(weights) else weights ** 2
-            probs_node = amplitudes
+        amplitudes = ((n['L'] @ n['A']) @ n['R']) @ n['C']
+        axes = ('batch', 'domain_batch', 'lmix', 'rmix')
+        amplitudes = amplitudes.tensor.permute(
+            [amplitudes.get_axis_num(axis) for axis in axes])
+        if torch.is_complex(amplitudes):
+            weights = amplitudes.real ** 2 + amplitudes.imag ** 2
         else:
-            if left_double and right_double:
-                rho = ((n['L'] @ n['A']) @ n['R']) @ n['Ab']
-            elif left_double:
-                rho = (n['L'] @ (n['A'] @ n['R'])) @ (n['Ab'] @ n['Rb'])
-            else:
-                rho = ((n['L'] @ n['A']) @ n['R']) @ (n['Lb'] @ n['Ab'])
-            probs_node = (rho @ n['C']) @ n['Cb']
-            weights = probs_node.tensor
-
-        domain_axis = probs_node.get_axis_num('domain_batch')
-        weights = weights.movedim(domain_axis, -1)
-        return weights.reshape(-1, embedded.shape[-2])
+            weights = amplitudes ** 2
+        return weights.sum(dim=(-2, -1))
 
     @torch.no_grad()
     def sample(self,
@@ -1144,18 +1062,19 @@ class SamplingMPS(tk.models.MPS):
         conditional on fixed values, use :meth:`condition` first and then call
         :meth:`sample` on the returned MPS.
 
-        An environment is double-layer (ket and bra contracted together) only
-        if it contains a summed site: an output node, or, without
-        ``in_condition``, an input to the right of the drawn site. Elsewhere
-        it is the ket alone. So without output nodes, ``in_condition`` fixes
-        every site but the one being drawn (a Gibbs refinement, e.g. after a
-        first draw from this MPS or from one returned by :meth:`condition`)
-        and every environment is single-layer; unconditioned, the right
-        environments are double-layer (identities when ``canonical``). With
-        an output node, the environments that contain it are double-layer,
-        which costs more than a draw without one: memory bond_dim² instead of
-        bond_dim per sample and site for the right environments kept during
-        the sweep. A sweep reuses a few fixed nodes from site to site, so the
+        Each environment is kept as a square root F of its density, ρ = F F†,
+        with one column where nothing is summed and one more per value of each
+        summed site (an output node, or, without ``in_condition``, an input to
+        the right of the drawn site), cut by a QR to the bond dimension. A
+        weight is then a sum of squared moduli, never negative. So without
+        output nodes, ``in_condition`` fixes every site but the one being drawn
+        (a Gibbs refinement, e.g. after a first draw from this MPS or from one
+        returned by :meth:`condition`) and every environment is one vector per
+        sample; unconditioned, the right environments are wider and have no
+        batch edge (identities when ``canonical``). With an output node, the
+        environments that contain it have a column per value, so the right
+        environments kept during the sweep cost bond_dim × out_dim per sample
+        and site. A sweep reuses a few fixed nodes from site to site, so the
         other memory does not grow with the number of sites.
 
         When ``build_matrices`` is ``True`` and a floating-point domain is
@@ -1193,9 +1112,9 @@ class SamplingMPS(tk.models.MPS):
             ``None``, domains are embedded with
             :func:`~tensorkrowch.embeddings.basis`.
         embedding_matrices : torch.Tensor, list[torch.Tensor] or tuple[torch.Tensor], optional
-            Physical metric matrices used to marginalize input nodes. If not
-            provided, identity matrices are used unless ``build_matrices`` is
-            ``True``.
+            Physical metric matrices used to marginalize input nodes, Hermitian
+            positive semi-definite (it raises otherwise). If not provided,
+            identity matrices are used unless ``build_matrices`` is ``True``.
         build_matrices : bool
             Boolean indicating whether metric matrices should be approximated
             numerically from ``domain`` and ``embedding``. Floating-point
@@ -1348,29 +1267,16 @@ class SamplingMPS(tk.models.MPS):
                       generator: Optional[torch.Generator]
                       ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """The body of :meth:`sample`: ``(samples, indices, unusable draws)``."""
-        # An environment is double-layer (ket and bra contracted together)
-        # only if it contains a summed site: an output node, or, without
-        # ``in_condition``, an input to the right of the drawn site. Everywhere
-        # else (drawn or given sites) it is the ket alone, one vector per
-        # sample.
+        # Every environment is a square root F of its density, ρ = F F†
+        # (D217): a single column where nothing is summed (the ket alone, one
+        # vector per sample), one more column per value of each summed site,
+        # cut to the bond dimension (``_sample_env_finish``).
         n_features = self._n_features
         conditioned = in_condition is not None
-        out_sites = [site for site in range(n_features)
-                     if site not in self._in_features]
-        first_out = min(out_sites, default=n_features)
-        last_out = max(out_sites, default=-1)
         last_in = max(self._in_features)
 
-        def left_double(site):
-            return site > first_out
-
-        def right_double(site):
-            return canonical or (site < last_out) or \
-                ((not conditioned) and (site < last_in))
-
         reference = self._mats_env[0].tensor
-        pbc = self._boundary == 'pbc'
-        if pbc:
+        if self._boundary == 'pbc':
             loop_dim = self._mats_env[0].shape[0]
             left = torch.eye(loop_dim, device=reference.device,
                              dtype=reference.dtype)
@@ -1378,19 +1284,22 @@ class SamplingMPS(tk.models.MPS):
         else:
             left = self._left_node.tensor
             right = self._right_node.tensor
+        left, right = left[..., None], right[..., None]
         left = left.expand(n_samples, *left.shape)
         if conditioned:
             right = right.expand(n_samples, *right.shape)
 
         data = [None] * n_features
-        matrix = [None] * n_features
+        root = [None] * n_features
         for idx, site in enumerate(self._in_features):
             if conditioned:
                 data[site] = in_condition[idx] \
                     if isinstance(in_condition, list) \
                     else in_condition[:, idx]
+            elif idx > 0 and matrices[idx] is matrices[idx - 1]:
+                root[site] = root[self._in_features[idx - 1]]
             else:
-                matrix[site] = matrices[idx]
+                root[site] = self._metric_root(matrices[idx])
 
         # Right environments of the drawn sites, built right to left (or
         # identities in right-canonical form). Only those are kept.
@@ -1399,18 +1308,16 @@ class SamplingMPS(tk.models.MPS):
         if canonical:
             for site in self._in_features:
                 bond = self._mats_env[site].shape[2]
-                eye = torch.eye(bond, device=reference.device,
-                                dtype=reference.dtype)
-                right_envs[site] = eye
+                right_envs[site] = torch.eye(bond, device=reference.device,
+                                             dtype=reference.dtype)
         else:
             right_envs[n_features - 1] = right
             for site in range(n_features - 1, 0, -1):
                 right = self._sample_right_step(
                     kernels, site, right,
-                    double=right_double(site),
                     batched=conditioned,
                     data=data[site],
-                    matrix=matrix[site],
+                    root=root[site],
                     renormalize=renormalize)
                 if (site - 1) in self._in_features:
                     right_envs[site - 1] = right
@@ -1424,14 +1331,12 @@ class SamplingMPS(tk.models.MPS):
         for site in range(n_features):
             if site not in self._in_features:
                 left = self._sample_left_step(
-                    kernels, site, left, left_double(site), None,
-                    renormalize)
+                    kernels, site, left, None, renormalize)
                 continue
 
             per_sample = domains[input_idx].ndim == 2
             probs = self._sample_site_weights(
-                kernels, site, left, left_double(site),
-                right_envs.pop(site), right_double(site),
+                kernels, site, left, right_envs.pop(site),
                 right_batched=conditioned and not canonical,
                 embedded=embeddings[input_idx])
 
@@ -1442,8 +1347,7 @@ class SamplingMPS(tk.models.MPS):
             unusable = ~torch.isfinite(probs).all(dim=1)
             probs = torch.where(unusable[:, None], torch.zeros_like(probs),
                                 probs)
-            probs = self._probabilities_from_amplitudes(
-                probs, imag_tol=1e-5 * self._n_features)
+            probs = self._divided_by_row_max(probs)
             unusable = unusable | (probs.amax(dim=1) <= 0)
             probs = torch.where(unusable[:, None], torch.ones_like(probs),
                                 probs)
@@ -1467,8 +1371,7 @@ class SamplingMPS(tk.models.MPS):
             if site == last_in:
                 break
             left = self._sample_left_step(
-                kernels, site, left, left_double(site), selected_embedding,
-                renormalize)
+                kernels, site, left, selected_embedding, renormalize)
 
         # Collect values in the order of ``in_features``.
         samples = torch.stack(samples, dim=1)

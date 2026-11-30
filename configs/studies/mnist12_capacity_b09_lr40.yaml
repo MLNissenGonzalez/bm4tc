@@ -1,0 +1,20 @@
+# MNIST 12x12, NAT, beta 0.9, r160 at the r40 lr: D213's contingent arm. beta 0.9 gained < .01
+# accuracy from r80 to r160 under the rank rule (lr * 40 / r), so r160 reruns at lr40 itself
+# (mnist12_nat's selected r40 lr at beta 0.9), to tell a plateau from the rule. Otherwise the
+# protocol of mnist12_capacity_b1.yaml.
+dataset: mnist12
+regime: nat
+seeds: [1]
+grid:
+  arch: [d3r160]
+  beta: [0.9]
+config:
+  trainer.max_epoch: 600
+  trainer.batch_size: 512
+  trainer.patience: 600
+  trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
+  trainer.optimizer.kwargs.lr: 0.0004658
+hpo: null
+analysis:
+  batch_size: 512              # D133
+  adaptive: {enabled: false}   # D129
