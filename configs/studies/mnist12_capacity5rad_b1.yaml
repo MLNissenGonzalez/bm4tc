@@ -1,0 +1,34 @@
+# MNIST 12x12, likelihood purification at radii 0.2 and 0.3 (D220), at beta = 1, r40 and r160.
+# One study per beta (_b0, _b05, _b09, _b1), the same protocol in each; it is stated here once.
+# Training is D216's seed 1 exactly (mnist12_capacity5_b*.yaml and mnist12_capacity5r160_b*.yaml:
+# lr = lr40(beta) * 40 / r, a fixed 600 epochs, D84's norm target), so seed 1 retrains D216's
+# seed 1 (a reproduction check). The analysis is D216's with two changes: likelihood purification
+# at delta 0.2 and 0.3 instead of 0.1, and no adaptive attack on Gibbs purification. New studies,
+# not a re-analysis in place: purify_delta enters the hashes of the uq and adaptive parts, so an
+# in-place re-analysis would overwrite D216's stored parts.
+# Launch with OMP_NUM_THREADS=2 per unit (D215).
+dataset: mnist12
+regime: nat
+seeds: [1]
+grid:
+  arch: [d3r40, d3r160]
+  beta: [1]
+config:
+  trainer.max_epoch: 600
+  trainer.batch_size: 512
+  trainer.patience: 600
+  trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
+archs:
+  d3r40: {trainer.optimizer.kwargs.lr: 0.00172}
+  d3r160: {trainer.optimizer.kwargs.lr: 0.0004299}
+hpo: null
+analysis:
+  batch_size: 512              # D133
+  purify_delta: [0.2, 0.3]     # D220: likelihood purification at larger radii
+  detector_masks:              # D194, as mnist12_nat
+    [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]
+  sweep_purify:                # D132, D158, as mnist12_nat
+    enabled: true
+    step: 0.3
+    sweeps: [1]
+    adaptive_seeds: []         # D220: no adaptive Gibbs attack (its numbers are D216's)
