@@ -25,7 +25,7 @@ from bm4tc.pipeline.figures.results import (Metric, Model, cell_stats, curve as 
 
 STYLE = {"font.size": 10, "axes.grid": True, "grid.alpha": 0.3, "legend.fontsize": 8,
          "figure.dpi": 150, "savefig.bbox": "tight", "pdf.fonttype": 42}
-XLABELS = {"beta": r"$\beta$", "bond_dim": "bond dimension $r$",
+XLABELS = {"beta": r"$\beta$", "bond_dim": "rank $R$",
            "phys_dim": "physical dimension $d$", "eps": r"$\varepsilon$",
            "sweeps": "sweeps $k$", "q": "detection percentile $q$"}
 

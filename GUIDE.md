@@ -12,7 +12,7 @@ this repository.
 **MPS Born machine** (`bm4tc/core/model.py`, `ConditionalBornMachine`, a
 `tensorkrowch` MPS). Each input feature x_i is embedded into a d-dimensional vector
 φ(x_i) (`bm4tc/core/embeddings.py`: legendre, fourier, cosine, hermite, chebychev1/2). An MPS
-of bond dimension r, with one extra site for the class, contracts the embedded input
+of rank R, with one extra site for the class, contracts the embedded input
 into amplitudes ψ(x, c) (complex64 by default, D4). The Born rule gives
 
     p(x, c) = |ψ(x, c)|² / Z,   Z = Σ_c ∫ |ψ(x, c)|² dx   (exact, by contracting the MPS with itself)
@@ -40,7 +40,7 @@ density on the larger domain, so it puts some mass outside the data's range.
 
 Data are rescaled to the embedding's input range (JEM: [−1, 1], no embedding).
 
-**Architecture names:** `d3r40` = embedding dimension d = 3, bond dimension r = 40.
+**Architecture names:** `d3r40` = embedding dimension d = 3, rank R = 40.
 
 **The model interface** (`bm4tc/core/interface.py`, D69). Everything after training
 sees a model only through `log_joint(x)` = log p(x, c) + C (shape B × K,
@@ -89,7 +89,7 @@ per feature apart, so they compare across embeddings and models (D170,
   geometric-mean norm; Adam's moments move exactly) or `balanced` (towards A†A = (B†B)ᵀ,
   the minimal node norm: exact sweeps, or with `rate` one soft step), after every
   `every`-th step. The training log carries `gauge/*` diagnostics at every validation
-  (also under `none`); the bond defects, which are costly at large r, only at the first and
+  (also under `none`); the bond defects, which are costly at large R, only at the first and
   every `defects_every`-th one. Optimiser arms beside Adam: `sgd`, and `normalized_gd` (each core
   moves by lr along its normalised gradient).
 - **Isometric form** (MPS, D192, D195, D210, `bm4tc/core/pogo.py`): `trainer.riemannian`
