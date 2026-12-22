@@ -1,0 +1,21 @@
+# MNIST 12x12 at beta = 0.1, r40 and r160, seeds 2 to 5 (D235, D240): with seed 1 from
+# mnist12_capacity_b01, five seeds of the bare classifier. The protocol is in
+# mnist12_capacity_b1.yaml; the learning rates are mnist12_capacity_b01's.
+dataset: mnist12
+regime: nat
+seeds: [2, 3, 4, 5]
+grid:
+  arch: [d3r40, d3r160]
+  beta: [0.1]
+config:
+  trainer.max_epoch: 600
+  trainer.batch_size: 512
+  trainer.patience: 600
+  trainer.norm_control.log_target: "n_features * log(in_dim) / 2"   # pilot A (D84)
+archs:
+  d3r40: {trainer.optimizer.kwargs.lr: 0.0001783}
+  d3r160: {trainer.optimizer.kwargs.lr: 4.457e-05}
+hpo: null
+analysis:
+  batch_size: 512              # D133
+  adaptive: {enabled: false}   # D129
