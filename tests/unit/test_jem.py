@@ -1,10 +1,10 @@
 """JEM in bm4tc.core.jem: model, sampler and trainer.
 
-The pinned numbers come from the pre-Phase-6 baseline (baselines/jem at commit
-2f0ce4b4, scratch script in the Phase 6.2 commit message): the moved model and
-sampler reproduce them exactly; the new trainer reproduces the old natural
-trainer's first epoch (see EPOCHS for why only the first).
+The logits are pinned from before Phase 6 (commit 2f0ce4b4); the sampler and the trainer were
+re-pinned with the restart of the chains (see EPOCHS).
 """
+import math
+
 import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
@@ -13,8 +13,8 @@ from bm4tc.core.interface import class_probabilities, log_px, nll
 from bm4tc.core.jem.model import (JEMMLP, JEMModelConfig, matched_width,
                                   mlp_parameter_count, mps_parameter_count)
 from bm4tc.core.jem.sampler import ReplayBuffer, SGLDConfig, SGLDSampler
-from bm4tc.core.jem.train import (SELECT_FROM, VALID_ROUNDS, VALID_TOL, JEMConfig, JEMTrainer,
-                                  ValidSamplerConfig)
+from bm4tc.core.jem.partition import AISConfig, log_partition
+from bm4tc.core.jem.train import JEMConfig, JEMTrainer
 from bm4tc.core.objective import OptimizerConfig
 from bm4tc.core.train import TrainConfig
 
@@ -59,7 +59,7 @@ def test_pinned_logits_and_sgld():
                           ReplayBuffer(16, 4, model.input_range, seed=0))
     torch.manual_seed(1)
     torch.testing.assert_close(sampler.sample_training(model, 4, "cpu").flatten(), torch.tensor([
-        0.38916242122650146, 0.8097428679466248, -0.19148622453212738, 0.7598147988319397,
+        0.1388111114501953, -0.14645300805568695, 0.2840004563331604, 0.04942557215690613,
         -0.7465163469314575, -0.5588380098342896, 0.6308173537254333, 0.567107081413269,
         -0.45225560665130615, 0.001027795486152172, 0.6123890280723572, 0.9865741729736328,
         -0.6065918803215027, -0.5022276043891907, -0.699862003326416, -0.9197969436645508]),
@@ -83,24 +83,17 @@ def _trainer(beta, evasion=None, max_epoch=3, save=False):
                       optimizer=OptimizerConfig(name="adam", kwargs={"lr": 1e-2, "weight_decay": 0.0}))
     jem = JEMConfig(
         sampler=SGLDConfig(num_steps=5, step_size=0.1, noise_std=0.01, buffer_size=32),
-        valid_sampler=ValidSamplerConfig(num_steps=5, step_size=0.1, buffer_size=32,
-                                         batch_size=8, num_batches=2, seed=7),
-        energy_l2=1e-2, grad_clip=10.0, input_noise_std=0.01)
+        log_Z=AISConfig(chains=64, temperatures=20), energy_l2=1e-2, grad_clip=10.0, input_noise_std=0.01)
     return JEMTrainer(model, cfg, jem, train, valid, CPU, seed=0)
 
 
-# beta 0.5, 3 epochs: (objective + penalty on train, loss_dis/valid,
-# objective/valid, acc/valid). Epoch 1 is the old NaturalTrainer's (nll/train,
-# dis_loss/valid, mixed_loss/valid, acc/valid). Later epochs differ from it on
-# purpose: validation is now the shared evaluate(), whose disabled tqdm around the
-# loader costs one torch RNG draw that the old JEM validation did not, so the
-# training stream shifts from epoch 2 on. objective/valid was re-pinned at D163 (the
-# validation chain refines until its log Z estimate stops rising: 0.6061, 0.5617,
-# 0.5206 before); the training stream and the other columns did not move.
+# beta 0.5, 3 epochs: (objective + penalty on train, loss_dis/valid, objective/valid,
+# acc/valid). Re-pinned when the replay buffer's restarts began to work, the penalty took the
+# generative term's weight and log Z came from annealed importance sampling.
 EPOCHS = [
-    (0.6512282689412435, 0.9979217052459717, 0.611006498336792, 0.6875),
-    (0.6038286754240592, 0.9266936779022217, 0.5694947719573975, 0.625),
-    (0.5626597174753745, 0.8615583181381226, 0.530038583278656, 0.625),
+    (0.6297136043819288, 0.9958436489105225, 0.8781010389328003, 0.6875),
+    (0.5829477869750311, 0.924048900604248, 0.8349060535430908, 0.625),
+    (0.5408061100946119, 0.8584572076797485, 0.7951596856117249, 0.625),
 ]
 
 
@@ -125,47 +118,59 @@ def test_beta_zero_has_no_generative_term():
     assert log[-1]["train"]["penalty"] == 0.0
 
 
-def test_selection_skips_the_cold_validation_chain():
-    """D161: a validation before SELECT_FROM, however low (here made the lowest, as
-    the cold validation chain makes it), is neither the best state nor counted."""
-    trainer = _trainer(0.5, max_epoch=SELECT_FROM + 2)
-    validate = trainer._validate
-
-    def cold_start(epoch):
-        valid = validate(epoch)
-        if epoch < SELECT_FROM:
-            valid["objective"] -= 10.0
-        return valid
-
-    trainer._validate = cold_start
-    log = []
-    trainer.train(on_epoch_end=lambda e, r: log.append((e, r["valid"]["objective"])))
-    selectable = [(objective, e) for e, objective in log if e >= SELECT_FROM]
-    assert trainer.best_epoch == min(selectable)[1]
+def test_restarted_chains_are_uniform_and_the_others_stay():
+    buffer = ReplayBuffer(5000, 4, (-1.0, 1.0))
+    buffer.data.fill_(0.5)                                # a value no uniform draw gives
+    torch.manual_seed(0)
+    for probability in (0.0, 0.05, 1.0):
+        samples, _ = buffer.initial(20000, probability, "cpu")
+        restarted = (samples != 0.5).any(1)
+        assert restarted.float().mean() == pytest.approx(probability, abs=0.01)
+        if probability == 1.0:
+            assert samples.min() < -0.99 and samples.max() > 0.99 and abs(samples.mean()) < 0.01
 
 
-@pytest.mark.parametrize("rises, rounds", [
-    ([2.0, 0.5], 3),               # stops at the first round that adds less than VALID_TOL
-    ([2.0, -0.5], 3),              # or lowers the estimate
-    ([2.0] * 50, VALID_ROUNDS),    # a chain still climbing stops at the cap
-])
-def test_validation_log_Z_refines_until_it_stops_rising(rises, rounds):
-    """D163: rounds of the validation chain until one raises the estimate by less
-    than VALID_TOL per modelled variable. ``rises`` are in units of that tolerance."""
-    trainer = _trainer(0.5)
-    n = trainer.model.data_dim + 1
-    estimates = [0.0]
-    for rise in rises:
-        estimates.append(estimates[-1] + rise * n * VALID_TOL)
-    calls = []
+def test_penalty_vanishes_with_beta():
+    """The penalty has the generative term's weight, so beta 0 is the limit of small beta."""
+    x, y = _loaders()[0].dataset.tensors
+    penalties = []
+    for beta in (0.5, 0.05):
+        torch.manual_seed(0)
+        penalties.append(_trainer(beta)._objective(x, y, 0.0)[1].item())
+    assert penalties[0] == pytest.approx(10 * penalties[1], rel=1e-5) and penalties[0] > 0
 
-    def one_round(epoch):
-        calls.append(epoch)
-        return estimates[len(calls) - 1]
 
-    trainer._log_Z_round = one_round
-    assert trainer._log_Z(3) == estimates[rounds - 1]
-    assert calls == [3] * rounds
+def test_log_partition_against_a_grid():
+    model = JEMMLP(JEMModelConfig(hidden_dims=[16, 16]), data_dim=2, num_classes=3)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.mul_(2.0)
+        edges = torch.linspace(-1, 1, 401)
+        grid = (edges[1:] + edges[:-1]) / 2
+        exact = torch.logsumexp(model.marginal_score(torch.cartesian_prod(grid, grid)), 0) \
+            + 2 * (edges[1] - edges[0]).log()
+    state = torch.random.get_rng_state()
+    assert log_partition(model, AISConfig(chains=2000), "cpu") == pytest.approx(exact.item(), abs=0.05)
+    assert torch.equal(torch.random.get_rng_state(), state)
+
+
+def test_log_partition_of_a_product_density_with_mass_at_the_wall():
+    """144 features, each with density ∝ exp(3·exp(-(x + 1) / 0.5)) (MNIST's background sits at
+    -1): log Z is 144 one-dimensional integrals."""
+    class Product:
+        input_range, data_dim, training = (-1.0, 1.0), 144, False
+
+        def eval(self): ...
+        def train(self, mode): ...
+
+        def marginal_score(self, x):
+            return (3 * torch.exp(-(x + 1) / 0.5)).sum(-1)
+
+    x = torch.linspace(-1, 1, 20001, dtype=torch.float64)
+    exact = 144 * torch.trapezoid(torch.exp(3 * torch.exp(-(x + 1) / 0.5)), x).log().item()
+    got = log_partition(Product(), AISConfig(temperatures=400), "cpu")
+    assert got == pytest.approx(exact, abs=1.0)
+    assert abs(exact - 144 * math.log(2)) > 50            # far from the uniform density
 
 
 def test_at_selects_on_objective_and_saves(tmp_path):

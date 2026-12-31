@@ -18,7 +18,7 @@ hpo:                           # the lr only (D80)
     trainer.optimizer.kwargs.lr: {log: [1e-5, 2e-3]}   # the jem_mnist12_nat range (D81)
 hparams_from:
   study: jem_mnist12_nat
-  params: [jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
+  params: [jem.energy_l2, jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
 analysis:
   detector_masks:              # D194: the detector's attack also confined to the digit (D193)
     [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]

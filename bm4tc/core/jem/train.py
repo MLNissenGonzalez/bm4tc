@@ -2,24 +2,19 @@
 
 For a training batch x with labels y and SGLD negatives x⁻ (persistent chains),
 
-    L = (1-β)·CE(x_adv) + (β/N)·L_gen(x)      (+ energy penalty)
+    L = (1-β)·CE(x_adv) + (β/N)·[L_gen(x) + energy penalty]
     L_gen(x) = -f_y(x) + mean logsumexp_c f(x⁻)
 
-L_gen is the contrastive estimate of -log p(x, y): the negatives' mean score
-stands in for log Z, so its gradient is the JEM gradient. NAT is ``evasion:
-null``: CE(x) in place of CE(x_adv); β=0 needs no negatives. x_adv is the shared PGD.
-N = ``n_vars(x)``, the features and the class, as for the MPS (D86).
+L_gen is the contrastive estimate of -log p(x, y): its gradient is the JEM gradient, but
+its value is not a likelihood, since the negatives' mean score is log Z minus the entropy
+of p. NAT is ``evasion: null``: CE(x) in place of CE(x_adv); β=0 needs neither negatives
+nor the penalty. x_adv is the shared PGD. N = ``n_vars(x)``, the features and the class, as
+for the MPS (D86).
 
-Validation and selection are the MPS's (:func:`bm4tc.core.objective.evaluate`,
-argmin ``objective``, D8), with log Z estimated by a standardized, seeded SGLD
-chain independent of the training sampler, so that weak training chains cannot
-buy a low validation loss. A chain that lags the model estimates log Z too low, and
-so ``objective``: each validation refines the chain in rounds until the estimate stops
-rising (D163; on ECG200, whose epoch is 1–2 optimizer steps, one round per epoch left
-``loss_x/valid`` below 0 for epochs 3–6). On MNIST 12×12 the first epochs' estimates
-stay low however long the chain runs (−2 to −4 in epochs 1–2, ``jem_mnist12_nat`` at
-β ≥ 0.9): selection starts at epoch :data:`SELECT_FROM` (D161).
-The replay buffer is part of the best state and of the checkpoint.
+Validation and selection are the MPS's (:func:`bm4tc.core.objective.evaluate`, argmin
+``objective``, D8), with log Z from annealed importance sampling
+(:mod:`bm4tc.core.jem.partition`), so ``loss_x`` is an estimate of -log p(x, y) in the
+MPS's units. The replay buffer is part of the best state and of the checkpoint.
 """
 import logging
 import math
@@ -35,36 +30,12 @@ from tqdm import tqdm
 from bm4tc.core.attacks import build_attack
 from bm4tc.core.embeddings import range_size_of, rel_to_abs
 from bm4tc.core.jem.model import JEMMLP, JEMModelConfig
+from bm4tc.core.jem.partition import AISConfig, log_partition
 from bm4tc.core.jem.sampler import ReplayBuffer, SGLDConfig, SGLDSampler
 from bm4tc.core.objective import evaluate, mix, n_vars, optimizer
 from bm4tc.core.train import TrainConfig, curriculum_eps, evasion_config
 
 logger = logging.getLogger(__name__)
-
-# The first epoch whose validation may become the best state and counts towards
-# patience, at β > 0 (D161; earlier validations are logged and reported to the HPO
-# pruner, whose warm-up is later). The validation chain's cold start lasts 1–2 epochs.
-SELECT_FROM = 5
-
-# The validation estimate of log Z is refined in rounds until a round raises it by
-# less than VALID_TOL nats per modelled variable (loss_x's unit, D86), at most
-# VALID_ROUNDS rounds (D163). ECG200 settles in 2–3 rounds after its first 10 epochs.
-VALID_TOL = 1e-4
-VALID_ROUNDS = 20
-
-
-@dataclass
-class ValidSamplerConfig:
-    """The standardized SGLD chain behind the validation log Z estimate."""
-    num_steps: int = 100
-    step_size: float = 0.05
-    noise_std: float = 0.005
-    reinit_probability: float = 0.1
-    buffer_size: int = 2048
-    batch_size: int = 256
-    num_batches: int = 4
-    seed: int = 12345
-
 
 @dataclass
 class JEMConfig:
@@ -72,8 +43,10 @@ class JEMConfig:
     knobs (beta, epochs, optimizer, attack, ...) are the ``trainer:`` node."""
     model: JEMModelConfig = field(default_factory=JEMModelConfig)
     sampler: SGLDConfig = field(default_factory=SGLDConfig)
-    valid_sampler: ValidSamplerConfig = field(default_factory=ValidSamplerConfig)
-    energy_l2: float = 1e-4            # squared-score penalty on positives and negatives
+    log_Z: AISConfig = field(default_factory=AISConfig)   # of the validation
+    # squared-score penalty on positives and negatives, relative to L_gen: a perfect fit is
+    # pulled towards scores of ±1/(2·energy_l2) nats
+    energy_l2: float = 1e-2
     grad_clip: Optional[float] = 10.0
     input_noise_std: float = 0.01      # Gaussian noise on the clean training inputs
 
@@ -91,16 +64,11 @@ class JEMTrainer:
         self.train_loader, self.valid_loader = train_loader, valid_loader
         self.device = device
 
-        lo_hi = model.input_range
         self.sampler = SGLDSampler(
-            jem.sampler, ReplayBuffer(jem.sampler.buffer_size, model.data_dim, lo_hi, seed=seed))
+            jem.sampler, ReplayBuffer(jem.sampler.buffer_size, model.data_dim, model.input_range,
+                                      seed=seed))
         if buffer is not None:
             self.sampler.buffer.load_state_dict(buffer)
-        v = jem.valid_sampler
-        self.valid_sampler = SGLDSampler(
-            SGLDConfig(num_steps=v.num_steps, step_size=v.step_size, noise_std=v.noise_std,
-                       reinit_probability=v.reinit_probability, buffer_size=v.buffer_size),
-            ReplayBuffer(v.buffer_size, model.data_dim, lo_hi, seed=v.seed))
 
         self.attack = None
         if cfg.evasion is not None:
@@ -146,49 +114,18 @@ class JEMTrainer:
             gen = -logits.gather(1, labels[:, None]).mean() + neg_score.mean()
             if self.jem.energy_l2 > 0:
                 pos_score = torch.logsumexp(logits, dim=-1)
-                penalty = self.jem.energy_l2 * (pos_score.square().mean()
-                                                + neg_score.square().mean())
+                penalty = beta / n_vars(data) * self.jem.energy_l2 * (
+                    pos_score.square().mean() + neg_score.square().mean())
         return mix(dis, gen, beta, n_vars(data)), penalty
 
     # ── Validation ──────────────────────────────────────────────────────────
 
-    def _log_Z(self, epoch: int) -> float:
-        """The validation estimate of log Z: the mean score of a standardized SGLD
-        chain, seeded per epoch apart from the training randomness, refined until it
-        stops rising (D163). nan at β=0."""
-        if self.cfg.beta <= 0:
-            return float("nan")
-        n = self.model.data_dim + 1                      # n_vars (D86)
-        estimate = self._log_Z_round(epoch)
-        for _ in range(VALID_ROUNDS - 1):
-            previous, estimate = estimate, self._log_Z_round(epoch)
-            if (estimate - previous) / n < VALID_TOL:
-                break
-        return estimate
-
-    def _log_Z_round(self, epoch: int) -> float:
-        """One round: the epoch's seeded draw of buffer slots, refined and scored."""
-        v = self.jem.valid_sampler
-        devices = []
-        if torch.device(self.device).type == "cuda":
-            index = torch.device(self.device).index
-            devices = [torch.cuda.current_device() if index is None else index]
-        scores = []
-        with torch.random.fork_rng(devices=devices):
-            torch.manual_seed(v.seed + epoch)
-            for _ in range(v.num_batches):
-                initial, indices = self.valid_sampler.buffer.initial(
-                    v.batch_size, v.reinit_probability, self.device)
-                samples = self.valid_sampler.refine(self.model, initial)
-                self.valid_sampler.buffer.update(indices, samples)
-                with torch.no_grad():
-                    scores.append(self.model.marginal_score(samples).mean().item())
-        return sum(scores) / len(scores)
-
-    def _validate(self, epoch: int) -> dict:
+    def _validate(self) -> dict:
+        log_Z = (log_partition(self.model, self.jem.log_Z, self.device) if self.cfg.beta > 0
+                 else float("nan"))
         return evaluate(
             self.model, self.valid_loader, self.device,
-            log_Z=self._log_Z(epoch), beta=self.cfg.beta, attack=self.attack,
+            log_Z=log_Z, beta=self.cfg.beta, attack=self.attack,
             eps_abs=self.eps_abs if self.attack is not None else 0.0,
         )
 
@@ -228,9 +165,6 @@ class JEMTrainer:
         cfg = self.cfg
         self.optimizer = optimizer(self.model.parameters(), cfg.optimizer)
         patience = 0
-        # a run shorter than SELECT_FROM still selects from its last validation
-        last_validation = max(cfg.eval_every, cfg.max_epoch // cfg.eval_every * cfg.eval_every)
-        select_from = 1 if cfg.beta <= 0 else min(SELECT_FROM, last_validation)
         regime = "JEM-AT" if self.attack is not None else "JEM"
         logger.info(f"{regime} training begins (beta={cfg.beta:.3g}, "
                     f"{self.model.count_parameters()} parameters).")
@@ -246,7 +180,7 @@ class JEMTrainer:
             record = {"train": train}
             validated = epoch % cfg.eval_every == 0
             if validated:
-                valid = self._validate(epoch)
+                valid = self._validate()
                 logged = dict(valid)
                 if "rob" in valid:
                     logged["rob"] = {self.eps_rel: valid["rob"]}
@@ -255,7 +189,7 @@ class JEMTrainer:
             record["diagnostics"] = self._diagnostics
             if on_epoch_end is not None:
                 on_epoch_end(epoch, record)
-            if validated and epoch >= select_from:
+            if validated:
                 if math.isfinite(valid["objective"]) and valid["objective"] < self.best["objective"]:
                     self.best, self.best_epoch = dict(valid), epoch
                     self._best_state = self._snapshot()

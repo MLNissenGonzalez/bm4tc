@@ -48,7 +48,8 @@ class ReplayBuffer:
         reinit = torch.rand(batch_size) < reinit_probability
         if reinit.any():
             lo, hi = self.input_range
-            samples[reinit].uniform_(lo, hi)
+            # an assignment: a boolean index returns a copy, which uniform_ would fill in vain
+            samples[reinit] = torch.empty(int(reinit.sum()), self.data_dim).uniform_(lo, hi)
         return samples.to(device), indices
 
     def update(self, indices: torch.LongTensor, samples: torch.Tensor) -> None:

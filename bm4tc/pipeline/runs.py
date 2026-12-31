@@ -58,6 +58,19 @@ HASH_NEUTRAL_DEFAULTS: Dict[str, Any] = {
     "trainer.riemannian": False,                           # D192, D210
 }
 
+# The ``jem`` node of every MPS run stored so far. An MPS run does not read that node, so it
+# is hashed as if it still held these values, and a change to the JEM leaves MPS results alone.
+MPS_JEM_NODE: Dict[str, Any] = {
+    "energy_l2": 1e-4, "grad_clip": 10.0, "input_noise_std": 0.01,
+    "model": {"activation": "silu", "depth": 2, "hidden_dims": None,
+              "input_range": [-1.0, 1.0], "match_bond_dim": 20, "match_in_dim": 3},
+    "sampler": {"buffer_size": 10000, "noise_std": 0.005, "num_steps": 20,
+                "reinit_probability": 0.05, "step_size": 0.01, "track_diagnostics": False},
+    "valid_sampler": {"batch_size": 256, "buffer_size": 2048, "noise_std": 0.005,
+                      "num_batches": 4, "num_steps": 100, "reinit_probability": 0.1,
+                      "seed": 12345, "step_size": 0.05},
+}
+
 register()
 
 
@@ -436,9 +449,11 @@ class Job:
     def config_hash(self, cfg: DictConfig, init: Optional[Dict[str, str]]) -> str:
         """What makes two runs the same run: the resolved config (W&B settings
         aside) and the warm start it continues from. A key of HASH_NEUTRAL_DEFAULTS
-        at its default is left out."""
+        at its default is left out, and an MPS run's unused JEM node is MPS_JEM_NODE."""
         content = OmegaConf.to_container(cfg, resolve=True)
         content.pop("tracking")
+        if content["model"] == "mps":
+            content["jem"] = MPS_JEM_NODE
         for key, default in HASH_NEUTRAL_DEFAULTS.items():
             *path, leaf = key.split(".")
             section = content

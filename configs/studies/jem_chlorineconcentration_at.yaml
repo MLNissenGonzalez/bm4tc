@@ -20,9 +20,9 @@ hpo:                           # the lr only (D80); D151: CV makes a trial ~5x d
   trials_per_param: 10         # as chlorineconcentration_at
   space:
     trainer.optimizer.kwargs.lr: {log: [1e-5, 1e-2]}   # as the other JEM AT studies: the NAT picks sat at 2e-3 (D160)
-hparams_from:                # not jem.energy_l2: the JEM AT studies train at its default 1e-4 (D160)
+hparams_from:
   study: jem_chlorineconcentration_nat
-  params: [jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
+  params: [jem.energy_l2, jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
 budgets: [0.001, 0.002, 0.005, 0.01]   # D165
 analysis:
   purify_delta: [0.002, 0.005, 0.01]   # D165

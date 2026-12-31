@@ -46,7 +46,7 @@ def test_run_dir_is_study_rooted(data_root):
     ("mnist12_nat", "10d8a10a77899095"),
     ("ecg200_nat", "8655b21e746a914b"),
     ("spirals_capacity", "6e96d9cb45bffc51"),
-    ("jem_mnist_nat", "8dd4b7bff909ffd2"),
+    ("jem_mnist_nat", "79e7959f8e50e20c"),
     # a free gauge study (uniform classes, defects every 10): re-hashed by D212 itself
     ("gauge_mnist_adam_r160", "22757eeebfb8ca93"),
 ])
@@ -160,7 +160,7 @@ def test_hparams_from_inherits_the_matching_cell(tmp_path, monkeypatch):
     for name in ("jem_mnist12_nat", "jem_mnist12_at"):
         (tmp_path / "outputs" / name).mkdir(parents=True)
     (tmp_path / "outputs/jem_mnist12_nat/hparams.yaml").write_text(
-        "raw/d3r20/b0.25:\n  trainer.optimizer.kwargs.lr: 1.0e-4\n  jem.energy_l2: 1.0e-5\n"
+        "raw/d3r20/b0.25:\n  trainer.optimizer.kwargs.lr: 1.0e-4\n  jem.energy_l2: 3.0e-3\n"
         "  jem.sampler.step_size: 0.02\n  jem.sampler.noise_std: 0.003\n"
         "  jem.sampler.num_steps: 40\n")
     (tmp_path / "outputs/jem_mnist12_at/hparams.yaml").write_text(
@@ -169,7 +169,7 @@ def test_hparams_from_inherits_the_matching_cell(tmp_path, monkeypatch):
     assert (cfg.jem.sampler.step_size, cfg.jem.sampler.noise_std, cfg.jem.sampler.num_steps) \
         == (0.02, 0.003, 40)
     assert cfg.trainer.optimizer.kwargs.lr == 3e-4      # its own, not NAT's
-    assert cfg.jem.energy_l2 == 1e-4                    # not named in hparams_from
+    assert cfg.jem.energy_l2 == 3e-3                    # NAT's, relative to L_gen
     assert cfg.model == "jem" and cfg.jem.model.match_bond_dim == 20
 
 

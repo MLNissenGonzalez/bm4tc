@@ -21,10 +21,7 @@ config:
   trainer.optimizer.kwargs.lr: 1e-2
   jem.sampler.num_steps: 5
   jem.sampler.buffer_size: 128
-  jem.valid_sampler.num_steps: 5
-  jem.valid_sampler.buffer_size: 64
-  jem.valid_sampler.batch_size: 32
-  jem.valid_sampler.num_batches: 2
+  jem.log_Z.temperatures: 10
   tracking.mode: disabled
 hpo: null
 budgets: [0.1, 0.15]

@@ -53,7 +53,8 @@ unnormalised (fine for thresholds and purification, not comparable across models
 logits are log p(x, c) up to a constant. Its parameter count is matched to an MPS:
 a JEM study's `arch: d3r40` means "the MLP whose real parameter count is nearest to
 the real degrees of freedom of the complex d3r40 MPS". It trains with the same
-objective; L_gen is contrastive, with SGLD negatives from a replay buffer. Its own
+objective; L_gen is contrastive, with SGLD negatives from a replay buffer. Validation
+estimates its log Z by annealed importance sampling (`core/jem/partition.py`). Its own
 defence is SGLD purification, the counterpart of the MPS's Gibbs purification.
 
 ## 2. Training

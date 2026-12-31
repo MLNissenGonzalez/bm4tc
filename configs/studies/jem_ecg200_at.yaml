@@ -19,10 +19,9 @@ config:
 hpo:                           # the lr only (D80)
   space:
     trainer.optimizer.kwargs.lr: {log: [1e-5, 1e-2]}   # as ecg200_at: the NAT picks sat at 2e-3 (D160)
-hparams_from:                # not jem.energy_l2: its default 1e-4 is far above the NAT
-                             # cells where the energy ran away (2e-6 to 5e-6, D160)
+hparams_from:
   study: jem_ecg200_nat
-  params: [jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
+  params: [jem.energy_l2, jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
 budgets: [0.01, 0.02, 0.05, 0.1]   # D145
 analysis:
   purify_delta: [0.02, 0.05, 0.1]   # D189: below, at and above the AT radius 0.05 (D153)
