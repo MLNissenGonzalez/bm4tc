@@ -120,9 +120,17 @@ class JEMTrainer:
 
     # ── Validation ──────────────────────────────────────────────────────────
 
+    def _ais_starts(self) -> torch.Tensor:
+        """Validation inputs, one per AIS chain (repeated if there are fewer inputs)."""
+        with torch.random.fork_rng(devices=[]):     # a DataLoader's iterator draws a global seed
+            data = torch.cat([x for x, _ in self.valid_loader])
+        chains = self.jem.log_Z.chains
+        return data.repeat(math.ceil(chains / len(data)), 1)[:chains]
+
     def _validate(self) -> dict:
-        log_Z = (log_partition(self.model, self.jem.log_Z, self.device) if self.cfg.beta > 0
-                 else float("nan"))
+        log_Z = float("nan")
+        if self.cfg.beta > 0:
+            log_Z = log_partition(self.model, self.jem.log_Z, self.device, self._ais_starts())
         return evaluate(
             self.model, self.valid_loader, self.device,
             log_Z=log_Z, beta=self.cfg.beta, attack=self.attack,

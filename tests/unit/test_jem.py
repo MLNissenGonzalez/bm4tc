@@ -154,6 +154,28 @@ def test_log_partition_against_a_grid():
     assert torch.equal(torch.random.get_rng_state(), state)
 
 
+def test_log_partition_takes_the_higher_estimate():
+    """Peaked scores and few temperatures: the estimate from the uniform density is far too low, and
+    the one from samples of p keeps log Z from being underestimated."""
+    class Peak:
+        input_range, data_dim, training = (-1.0, 1.0), 20, False
+
+        def eval(self): ...
+        def train(self, mode): ...
+
+        def marginal_score(self, x):
+            return -200 * (x - 0.3).square().sum(-1)
+
+    exact = 10 * math.log(math.pi / 200)
+    cfg = AISConfig(temperatures=10, chains=256)
+    torch.manual_seed(0)
+    samples = 0.3 + torch.randn(256, 20) / 20
+    assert log_partition(Peak(), cfg, "cpu") < exact - 5
+    assert log_partition(Peak(), cfg, "cpu", samples) > exact - 1
+    fine = AISConfig(temperatures=2000, chains=256)
+    assert log_partition(Peak(), fine, "cpu", samples) == pytest.approx(exact, abs=1.0)
+
+
 def test_log_partition_of_a_product_density_with_mass_at_the_wall():
     """144 features, each with density ∝ exp(3·exp(-(x + 1) / 0.5)) (MNIST's background sits at
     -1): log Z is 144 one-dimensional integrals."""

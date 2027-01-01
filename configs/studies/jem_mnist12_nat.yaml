@@ -11,7 +11,8 @@ grid:
 config:
   trainer.max_epoch: 100
   trainer.batch_size: 512
-  trainer.patience: 30
+  trainer.eval_every: 5        # log Z costs as much as 1-2 epochs
+  trainer.patience: 6          # validations: 30 epochs
 hpo:                           # five hparams: 75 trials (D81)
   space:
     trainer.optimizer.kwargs.lr: {log: [1e-5, 2e-3]}

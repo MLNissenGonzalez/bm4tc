@@ -10,7 +10,8 @@ grid:
 config:
   trainer.max_epoch: 500
   trainer.batch_size: 64
-  trainer.patience: 150
+  trainer.eval_every: 5        # log Z costs as much as 1-2 epochs
+  trainer.patience: 30          # validations: 150 epochs
 hpo:                           # five hparams: 30 trials, each on 5 folds (D148)
   trials_per_param: 6          # D155: 15 (D81) costs ~10 h per study under CV
   space:

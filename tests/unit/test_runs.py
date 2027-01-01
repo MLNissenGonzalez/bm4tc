@@ -46,7 +46,7 @@ def test_run_dir_is_study_rooted(data_root):
     ("mnist12_nat", "10d8a10a77899095"),
     ("ecg200_nat", "8655b21e746a914b"),
     ("spirals_capacity", "6e96d9cb45bffc51"),
-    ("jem_mnist_nat", "79e7959f8e50e20c"),
+    ("jem_mnist_nat", "5fd434e37a79cf4f"),
     # a free gauge study (uniform classes, defects every 10): re-hashed by D212 itself
     ("gauge_mnist_adam_r160", "22757eeebfb8ca93"),
 ])
