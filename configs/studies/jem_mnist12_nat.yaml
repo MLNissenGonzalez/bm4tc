@@ -16,7 +16,7 @@ config:
 hpo:                           # five hparams: 75 trials (D81)
   space:
     trainer.optimizer.kwargs.lr: {log: [1e-5, 2e-3]}
-    jem.energy_l2: {log: [1e-4, 1e-1]}   # relative to L_gen
+    jem.energy_l2: {log: [1e-6, 1e-1]}   # relative to L_gen
     jem.sampler.step_size: {log: [1e-3, 3e-1]}
     jem.sampler.noise_std: {log: [1e-3, 3e-2]}
     jem.sampler.num_steps: {choice: [20, 40]}
