@@ -1,25 +1,23 @@
 # JEM baseline on MNIST 12x12, NAT, the default beta ladder, cold (D35). arch is
 # the MPS each JEM is sized to: two hidden layers, real parameter count nearest to
-# the MPS's real degrees of freedom (D70). HPO space from the rebuttal's JEM HPO
-# (lr, energy penalty, training SGLD); at beta=0 the SGLD knobs are unused.
+# the MPS's real degrees of freedom (D70). One setting for every beta, a fixed
+# number of epochs, the last one kept; at beta=0 the SGLD knobs are unused.
 dataset: mnist12
 model: jem
 regime: nat
 grid:
   embedding: [raw]
   arch: [d3r20, d3r40]
-config:
+config:                        # no search: the likelihood cannot rank these JEMs (log Z is too hard)
   trainer.max_epoch: 100
   trainer.batch_size: 512
-  trainer.eval_every: 5        # log Z costs as much as 1-2 epochs
-  trainer.patience: 6          # validations: 30 epochs
-hpo:                           # five hparams: 75 trials (D81)
-  space:
-    trainer.optimizer.kwargs.lr: {log: [1e-5, 2e-3]}
-    jem.energy_l2: {log: [1e-6, 1e-1]}   # relative to L_gen
-    jem.sampler.step_size: {log: [1e-3, 3e-1]}
-    jem.sampler.noise_std: {log: [1e-3, 3e-2]}
-    jem.sampler.num_steps: {choice: [20, 40]}
+  trainer.eval_every: 100      # = max_epoch: the last epoch is the one kept
+  trainer.optimizer.kwargs.lr: 1.0e-4
+  jem.energy_l2: 1.0e-5        # relative to L_gen
+  jem.sampler.step_size: 0.01
+  jem.sampler.noise_std: 0.005
+  jem.sampler.num_steps: 20
+hpo: null
 analysis:
   detector_masks:              # D194: the detector's attack also confined to the digit (D193)
     [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]

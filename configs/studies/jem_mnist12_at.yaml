@@ -1,6 +1,6 @@
 # JEM PGD-AT on MNIST 12x12 (D71), warm from jem_mnist12_nat's beta=0 runs; the
 # same attack, budgets and beta grid as mnist12_at. beta=0 is MLP-AT; at beta>0 the
-# training SGLD is the one selected for the same jem_mnist12_nat cell (hparams_from).
+# penalty and the training SGLD are jem_mnist12_nat's.
 dataset: mnist12
 model: jem
 regime: at
@@ -13,12 +13,13 @@ config:
   trainer.max_epoch: 150       # D88: full radius from epoch 105
   trainer.batch_size: 512
   trainer.patience: 8          # validations (eval_every 5): 40 epochs (D88)
+  jem.energy_l2: 1.0e-5
+  jem.sampler.step_size: 0.01
+  jem.sampler.noise_std: 0.005
+  jem.sampler.num_steps: 20
 hpo:                           # the lr only (D80)
   space:
     trainer.optimizer.kwargs.lr: {log: [1e-5, 2e-3]}   # the jem_mnist12_nat range (D81)
-hparams_from:
-  study: jem_mnist12_nat
-  params: [jem.energy_l2, jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
 analysis:
   detector_masks:              # D194: the detector's attack also confined to the digit (D193)
     [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]

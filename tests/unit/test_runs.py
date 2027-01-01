@@ -155,22 +155,22 @@ def test_hparams_are_read_per_cell(tmp_path, monkeypatch):
 
 def test_hparams_from_inherits_the_matching_cell(tmp_path, monkeypatch):
     monkeypatch.setenv("BM4TC_DATA_ROOT", str(tmp_path))
-    study = Study("jem_mnist12_at")
-    cell = next(c for c in study.cells() if c.beta == 0.25 and c.arch == "d3r20")
-    for name in ("jem_mnist12_nat", "jem_mnist12_at"):
+    study = Study("jem_mnist_at")
+    cell = next(c for c in study.cells() if c.beta == 0.25 and c.arch == "d3r40")
+    for name in ("jem_mnist_nat", "jem_mnist_at"):
         (tmp_path / "outputs" / name).mkdir(parents=True)
-    (tmp_path / "outputs/jem_mnist12_nat/hparams.yaml").write_text(
-        "raw/d3r20/b0.25:\n  trainer.optimizer.kwargs.lr: 1.0e-4\n  jem.energy_l2: 3.0e-3\n"
+    (tmp_path / "outputs/jem_mnist_nat/hparams.yaml").write_text(
+        "raw/d3r40/b0.25:\n  trainer.optimizer.kwargs.lr: 1.0e-4\n  jem.energy_l2: 3.0e-3\n"
         "  jem.sampler.step_size: 0.02\n  jem.sampler.noise_std: 0.003\n"
         "  jem.sampler.num_steps: 40\n")
-    (tmp_path / "outputs/jem_mnist12_at/hparams.yaml").write_text(
+    (tmp_path / "outputs/jem_mnist_at/hparams.yaml").write_text(
         f"{cell.name}:\n  trainer.optimizer.kwargs.lr: 3.0e-4\n")
     cfg = Job(study, cell, 1).compose()
     assert (cfg.jem.sampler.step_size, cfg.jem.sampler.noise_std, cfg.jem.sampler.num_steps) \
         == (0.02, 0.003, 40)
     assert cfg.trainer.optimizer.kwargs.lr == 3e-4      # its own, not NAT's
     assert cfg.jem.energy_l2 == 3e-3                    # NAT's, relative to L_gen
-    assert cfg.model == "jem" and cfg.jem.model.match_bond_dim == 20
+    assert cfg.model == "jem" and cfg.jem.model.match_bond_dim == 40
 
 
 def test_jem_study_needs_the_raw_embedding(tmp_path, monkeypatch):
