@@ -1,6 +1,8 @@
 # JEM PGD-AT on full MNIST (D71, D174, D180, D181), warm from jem_mnist_nat's
-# beta=0 runs; the same attack, budgets and beta grid as mnist_at. At beta>0 the training
-# SGLD is the one selected for the same jem_mnist_nat cell (hparams_from).
+# beta=0 runs; the same attack, budgets and beta grid as mnist_at. At beta>0 the penalty
+# and the training SGLD are jem_mnist_nat's. The lr is searched at beta=0 only, where the
+# objective holds no likelihood, and then serves every beta: `hpo --cell raw/d3r40/b0/eps0.1`,
+# the result pinned under `archs`. The last epoch is kept.
 dataset: mnist
 model: jem
 regime: at
@@ -13,14 +15,16 @@ config:
   trainer.max_epoch: 300       # D181: at 150 (D88) every run was best at the last epoch;
                                # the ramp ends at 70%, so full radius from epoch 210
   trainer.batch_size: 512
-  trainer.patience: 8          # validations (eval_every 5): 40 epochs (D88)
-hpo:                           # the lr only (D80)
+  trainer.eval_every: 300      # = max_epoch: the last epoch is the one kept, and scored by the search
+  jem.energy_l2: 1.0e-5
+  jem.sampler.step_size: 0.01
+  jem.sampler.noise_std: 0.005
+  jem.sampler.num_steps: 20
+hpo:                           # the lr only (D80); one validation per trial, so nothing to prune
+  pruning: {enabled: false}
   space:
     trainer.optimizer.kwargs.lr: {log: [1e-6, 1e-4]}   # D181: in [1e-5, 2e-3] every cell picked
                                                        # 1e-5, the objective rising with lr
-hparams_from:
-  study: jem_mnist_nat
-  params: [jem.energy_l2, jem.sampler.step_size, jem.sampler.noise_std, jem.sampler.num_steps]
 analysis:
   detector_masks:              # D194: the detector's attack also confined to the digit (D193)
     [{window: 0.67}, {data: 0.1}, {digit: 0}, {digit: 1}]
